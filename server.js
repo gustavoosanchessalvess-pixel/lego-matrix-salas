@@ -1,6 +1,6 @@
 // SALAS DO JOGO: só junta as pessoas e repassa mensagens. Nada é guardado; sala vazia some.
 // Binário que começa com 0xFE: o segundo byte diz para quem vai (bit 0 = pessoa 1 ... bit 7 = pessoa 8). Sem isso, vai para todos.
-// Silêncio de 5 s: {t:'ausente',id} para a sala e o papel de dono passa adiante; voltou a falar: {t:'presente',id}; 15 s: sai da sala como quem caiu. O navegador responde o ping sozinho, mesmo com a aba escondida.
+// Silêncio de 5 s: {t:'ausente',id} para a sala e o papel de dono passa adiante; voltou a falar: {t:'presente',id}; 15 s: sai da sala como quem caiu. Só mensagem do jogo conta como sinal de vida: o ping do WebSocket é respondido pelo intermediário da hospedagem mesmo depois que a pessoa caiu. Com 1,5 s de silêncio o servidor manda {t:'oi'} e o jogo responde {t:'oi'} na mesma hora, sem depender de relógio (aba escondida atrasa os relógios).
 // Quem cai (sem mandar 'sai') tem a vaga guardada por 45 s: volta com {modo:'volta', cod, chave} e recebe o mesmo número. Sala sem ninguém espera o mesmo tempo.
 import http from 'node:http'; import { randomBytes } from 'node:crypto'; import { WebSocketServer } from 'ws';
 const PORTA = +process.env.PORT || 8787, PADRAO = 5, TETO = 8, MAX_SALAS = 60, ESPERA = +process.env.ESPERA || 45000, /* silêncio até ser dado como ausente e até sair da sala */ AUSENTE = +process.env.AUSENTE || 5000, SOME = +process.env.SOME || 15000, LETRAS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -35,7 +35,7 @@ function sai(w, caiu) { const s = w.sala; if (!s) return; w.sala = null; s.gente
 function passa(s) { const p = [...s.gente.values()].filter(q => !q.fora).map(q => q.id), id = Math.min(...(p.length ? p : s.gente.keys())); if (id === s.dono) return; s.dono = id; todos(s, { t: 'dono', id }); }
 function ouvi(w) { w.ult = Date.now(); if (!w.fora) return; w.fora = false; const s = w.sala; if (!s) return; todos(s, { t: 'presente', id: w.id }, w); if (s.gente.get(s.dono)?.fora !== false && s.dono !== w.id) passa(s); }
 wss.on('connection', w => {
-  w.fora = false; w.ult = Date.now(); w.fichas = 120; w.tz = Date.now(); w.on('pong', () => ouvi(w)); w.on('error', () => { }); w.on('close', () => sai(w, true));
+  w.fora = false; w.ult = Date.now(); w.fichas = 120; w.tz = Date.now(); w.on('error', () => { }); w.on('close', () => sai(w, true));
   w.on('message', (d, bin) => { try { recebe(w, d, bin); } catch (e) { console.error('mensagem', e.message); } }); /* nada que uma pessoa mande derruba a sala das outras */
 });
 function recebe(w, d, bin) {
@@ -43,11 +43,11 @@ function recebe(w, d, bin) {
     const s = w.sala;
     if (bin) { const k = d[0] === 0xFE ? 2 : 0; if (!s || d.length <= k) return; const so = k ? d[1] : 255; const b = Buffer.allocUnsafe(d.length - k + 1); b[0] = w.id; d.copy(b, 1, k); for (const q of s.gente.values()) if (q !== w && so >> q.id - 1 & 1 && q.readyState === 1 && q.bufferedAmount < 60000) q.send(b, { binary: true }); return; }
     let m; try { m = JSON.parse(d); } catch { return; } if (!m || typeof m !== 'object') return;
-    if (m.t === 'entra') return entra(w, m); if (m.t === 'ping') return manda(w, { t: 'pong', a: m.a, s: a }); if (!s) return; if (m.t === 'sai') return sai(w);
+    if (m.t === 'entra') return entra(w, m); if (m.t === 'ping') return manda(w, { t: 'pong', a: m.a, s: a }); if (!s || m.t === 'oi') return; if (m.t === 'sai') return sai(w);
     if (m.t === 'est') { if (w.id === s.dono && JSON.stringify(m.v ?? null).length < 2000) s.est = m.v; return; } if (m.t === 'expulsa') { if (w.id === s.dono) { const q = s.gente.get(m.id | 0); if (q && q !== w) { manda(q, { t: 'expulso' }); sai(q); } } return; }
-    if (['dentro', 'entrou', 'saiu', 'dono', 'erro', 'expulso', 'pong', 'ausente', 'presente'].includes(m.t)) return; /* só o servidor diz isso */
+    if (['dentro', 'entrou', 'saiu', 'dono', 'erro', 'expulso', 'pong', 'ausente', 'presente', 'oi'].includes(m.t)) return; /* só o servidor diz isso */
     m.de = w.id; if (m.para) { const q = s.gente.get(m.para | 0); if (q) manda(q, m); } else todos(s, m, w);
 }
-setInterval(() => { const a = Date.now(); for (const w of wss.clients) { const q = a - w.ult; if (q > SOME) { sai(w, true); w.terminate(); continue; } if (q > AUSENTE && !w.fora) { w.fora = true; const s = w.sala; if (s) { todos(s, { t: 'ausente', id: w.id }, w); if (s.dono === w.id) passa(s); } } if (q > AUSENTE * .3 && w.readyState === 1) w.ping(); } }, Math.min(1000, AUSENTE / 5)).unref(); setInterval(faxina, 20000).unref();
+setInterval(() => { const a = Date.now(); for (const w of wss.clients) { const q = a - w.ult; if (q > SOME) { sai(w, true); w.terminate(); continue; } if (q > AUSENTE && !w.fora) { w.fora = true; const s = w.sala; if (s) { todos(s, { t: 'ausente', id: w.id }, w); if (s.dono === w.id) passa(s); } } if (q > AUSENTE * .3) manda(w, { t: 'oi' }); } }, Math.min(1000, AUSENTE / 5)).unref(); setInterval(faxina, 20000).unref();
 srv.listen(PORTA, () => console.log('salas na porta', PORTA));
 process.on('SIGTERM', () => { for (const w of wss.clients) w.close(1012, 'reinicio'); srv.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); });
